@@ -24,7 +24,7 @@ from typing import Callable
 
 import psutil
 
-from . import power, system_info
+from . import media, power, system_info
 from .bot import COMMANDS, KEYBOARD, Bot, ResumeWatcher
 from .config import LOG_DIR, ConfigError, add_allowed_user, format_quiet_hours, load_config
 from .patrol import INTERRUPTED, SLEPT, STAY, USER, Patrol
@@ -175,7 +175,7 @@ def run(session_less: bool = False) -> int:
             return system_info.status_text(session_open=False)
     else:
         idle_fn, status_fn = system_info.idle_seconds, system_info.status_text
-    bot = Bot(cfg, client, power, status_fn=status_fn, idle_fn=idle_fn)
+    bot = Bot(cfg, client, power, status_fn=status_fn, idle_fn=idle_fn, media=media)
     bot.session_less = session_less
     stop = threading.Event()
 
@@ -232,7 +232,8 @@ def run(session_less: bool = False) -> int:
             text += f"\nOtomatik uyku: {cfg.idle_sleep_s // 60} dk kimse kullanmazsa uyur."
         if session_less:
             text += "\n\n👤 Oturum açık değil (giriş ekranında). Komutların yine çalışır."
-        bot.notify_owners("\n\n".join([text, *warnings]))
+        # Klavye de gitsin: yeni eklenen butonlar (ör. 🎬 Video) telefonda kendiliğinden görünür.
+        bot.notify_owners("\n\n".join([text, *warnings]), KEYBOARD)
 
     if patrol.enabled and time.time() - psutil.boot_time() < 900:
         # Gece kendiliğinden açıldıysa (Windows Update vb.) ve kimse kullanmazsa tekrar uyut.

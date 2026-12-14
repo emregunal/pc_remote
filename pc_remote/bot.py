@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable, Protocol
 
+from . import video
 from .config import Config, format_quiet_hours
 from .power import ES_AWAYMODE_REQUIRED, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED
 from .system_info import format_duration
 from .telegram import NetworkError, TelegramClient, TelegramError
+from .video import Media
 
 log = logging.getLogger(__name__)
 
@@ -24,22 +28,32 @@ IDLE_WARN_BEFORE_S = 5 * 60
 LOOP_GAP_S = 120
 # Başka bir program bunlardan birini istiyorsa (film, sunum, indirme...) PC kullanılıyor sayılır.
 IN_USE_FLAGS = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_AWAYMODE_REQUIRED
+# Uyku/açılış sonrası ilk Telegram sorgusu bundan kısa sürede döndüyse gelenler birikmiş eski
+# mesajlardır (uzun sorgu yeni mesaj gelene kadar bekler, birikmiş varsa hemen döner).
+BACKLOG_RETURN_S = 2.0
 
 COMMANDS: list[tuple[str, str]] = [
     ("uyandir", "Uyandır / açık kalsın"),
-    ("uyku", "Bilgisayarı uyut"),
+    ("uyku", "Bilgisayarı uyut (/uyku 30 = 30 dk sonra)"),
+    ("video", "Video ve ses kumandası"),
+    ("oynat", "Videoyu oynat"),
+    ("durdur", "Videoyu durdur"),
+    ("ses", "Ses düzeyi (/ses 40)"),
+    ("sessiz", "Sesi kapat / geri aç"),
+    ("ekran", "Ekran görüntüsü"),
     ("durum", "Durum bilgisi"),
     ("kilitle", "Ekranı kilitle"),
     ("hazirda", "Hazırda beklet"),
     ("kapat", "Bilgisayarı kapat"),
     ("yeniden", "Yeniden başlat"),
-    ("iptal", "Bekleyen kapatmayı iptal et"),
+    ("iptal", "Bekleyen kapatmayı / uyku zamanlayıcısını iptal et"),
     ("menu", "Butonları göster"),
 ]
 
 BUTTONS: dict[str, str] = {
     "☀️ Uyandır": "uyandir",
     "😴 Uyku": "uyku",
+    "🎬 Video": "video",
     "📊 Durum": "durum",
     "🔒 Kilitle": "kilitle",
     "🛌 Hazırda Beklet": "hazirda",
@@ -50,9 +64,9 @@ BUTTONS: dict[str, str] = {
 KEYBOARD = {
     "keyboard": [
         [{"text": "☀️ Uyandır"}, {"text": "😴 Uyku"}],
-        [{"text": "📊 Durum"}, {"text": "🔒 Kilitle"}],
-        [{"text": "🛌 Hazırda Beklet"}, {"text": "⏻ Kapat"}],
-        [{"text": "🔄 Yeniden Başlat"}],
+        [{"text": "🎬 Video"}, {"text": "📊 Durum"}],
+        [{"text": "🔒 Kilitle"}, {"text": "🛌 Hazırda Beklet"}],
+        [{"text": "⏻ Kapat"}, {"text": "🔄 Yeniden Başlat"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -68,6 +82,11 @@ LABELS = {
 # Bu komutlar eski bir mesajdan geliyorsa (ör. PC kapalıyken birikmişse) uygulanmaz.
 # /uyandir bilerek yok: nöbet modunda saatlerce bekleyip sonra işlenmesi normal.
 POWER_COMMANDS = frozenset(LABELS) | {"kilitle"}
+# Video/ses komutları da: uyurken gönderilen "oynat" saatler sonra boş odada video başlatmasın.
+MEDIA_COMMANDS = frozenset(video.TEXT_ACTIONS) | {"ses"}
+TIME_SENSITIVE = POWER_COMMANDS | MEDIA_COMMANDS
+# Oturum açılmadan (giriş ekranında) çalışmayan komutlar.
+VIDEO_COMMANDS = MEDIA_COMMANDS | {"video", "ekran"}
 
 
 class Power(Protocol):
@@ -100,6 +119,15 @@ def parse_command(text: str) -> str | None:
     return word.split("@", 1)[0].lower() or None
 
 
+def command_arg(text: str) -> str:
+    """'/ses 40' -> '40'. Butonlarda ve argümansız komutlarda boş."""
+    text = (text or "").strip()
+    if not text.startswith("/"):
+        return ""
+    parts = text.split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
 def confirm_markup(command: str) -> dict:
     return {
         "inline_keyboard": [[
@@ -118,12 +146,14 @@ class Bot:
         *,
         status_fn: Callable[[], str],
         idle_fn: Callable[[], float | None],
+        media: Media | None = None,
         clock: Callable[[], float] = time.time,
         pause: Callable[[float], None] = time.sleep,
     ):
         self.cfg = config
         self.client = client
         self.power = power
+        self.media = media
         self.status_fn = status_fn
         self.idle_fn = idle_fn
         self.clock = clock
@@ -145,6 +175,14 @@ class Bot:
         self.last_activity_at = clock()     # en son biri ya da bir program PC'yi kullandığında
         self._idle_warned = False
         self._last_idle_check = clock()
+
+        # Uyku zamanlayıcısı (/uyku 30, ⏲️ butonu): bu anda uyunur. Arada uyunursa iptal olur.
+        self.sleep_timer_at: float | None = None
+        # Sıradaki sorgu, uyku/açılış sırasında birikmiş eski butonları getirebilir.
+        self._backlog = False
+        # İşlenen parti birikmiş eski güncellemelerden mi? Video butonları o zaman uygulanmaz:
+        # butonların gönderilme zamanı bilinmez, mesajlardaki gibi yaşa bakılamaz.
+        self._backlog_batch = False
 
     @property
     def patrol_minutes(self) -> int:
@@ -173,11 +211,16 @@ class Bot:
 
     def run_forever(self, stop: threading.Event) -> None:
         backoff = 1.0
+        self._backlog = True  # PC kapalıyken basılmış butonlar bekliyor olabilir
         while not stop.is_set():
             try:
                 self.check_idle_sleep()
             except Exception:
                 log.exception("Otomatik uyku kontrolü başarısız")
+            try:
+                self.check_sleep_timer()
+            except Exception:
+                log.exception("Uyku zamanlayıcısı kontrolü başarısız")
             try:
                 self.poll_once()
                 backoff = 1.0
@@ -203,6 +246,8 @@ class Bot:
     def poll_once(self, timeout_s: int = 30) -> None:
         started = self.clock()
         updates = self.client.get_updates(self.offset, timeout_s=timeout_s)
+        self._backlog_batch = self._backlog and self.clock() - started < BACKLOG_RETURN_S
+        self._backlog = False
         for update in updates:
             self.offset = update["update_id"] + 1
             action = self._safe_handle(update)
@@ -252,6 +297,74 @@ class Bot:
             self.stay_awake = on
             self.power.keep_awake(on)
 
+    def _sleep_now(self, hibernate: bool = False) -> None:
+        """Botun başlattığı her uyku buradan geçer (ana döngü iş parçacığı). Çağrı PC uyanınca döner."""
+        self._set_stay_awake(False)
+        self._pause_media()
+        if hibernate:
+            self.before_hibernate()
+        else:
+            self.before_sleep()
+        try:
+            (self.power.hibernate if hibernate else self.power.sleep)()
+        finally:
+            self._backlog = True  # uyurken basılan butonlar birikmiş olabilir
+
+    def _pause_media(self) -> None:
+        """Oynayan videoyu durdurur. Yoksa PC her uyandığında (nöbet kontrolü dahil) video
+        kaldığı yerden sesli devam eder."""
+        if self.media is None or self.session_less:
+            return
+        try:
+            count = self.media.pause_all()
+        except Exception as exc:
+            log.warning("Uyumadan önce video durdurulamadı: %s", exc)
+            return
+        if count:
+            log.info("Uyumadan önce %d oynatıcı durduruldu.", count)
+
+    # --- Uyku zamanlayıcısı ---------------------------------------------------------------
+
+    def set_sleep_timer(self, minutes: int) -> str:
+        """minutes=0 zamanlayıcıyı kapatır. Sonuç metnini döner."""
+        if minutes <= 0:
+            had = self.sleep_timer_at is not None
+            self.sleep_timer_at = None
+            return "⏲️ Uyku zamanlayıcısı kapatıldı." if had else "Kurulu bir uyku zamanlayıcısı yok."
+        now = self.clock()
+        self.sleep_timer_at = now + minutes * 60
+        log.info("Uyku zamanlayıcısı kuruldu: %d dk", minutes)
+        return video.timer_line(self.sleep_timer_at, now) + ". Vazgeçersen /iptal."
+
+    def check_sleep_timer(self) -> None:
+        """Ana döngüden çağrılır. Zamanı gelince (biri PC'yi kullanmıyorsa) uyutur."""
+        at = self.sleep_timer_at
+        now = self.clock()
+        if at is None or now < at:
+            return
+        self.sleep_timer_at = None
+        if now - at > LOOP_GAP_S:
+            # Zamanında bakılamadı (arada uyunmuş olabilir): saatler sonra uyutmak sürpriz olur.
+            log.info("Uyku zamanlayıcısı %s gecikti, uygulanmadı.", format_duration(now - at))
+            return
+        if self.patrol_check_active:
+            return
+        idle = self.idle_fn()
+        if idle is not None and idle < ACTIVE_USER_IDLE_S:
+            log.info("Uyku zamanlayıcısı doldu ama PC kullanılıyor; uyutulmadı.")
+            self.notify_owners("⏲️ Uyku zamanı geldi ama bilgisayar şu an kullanılıyor, uyutmadım.")
+            return
+        log.info("Uyku zamanlayıcısı doldu. Güç işlemi: uyku")
+        self.notify_owners("⏲️ Uyku zamanlayıcısı doldu, uykuya geçiyorum." + self._after_sleep_note())
+        try:
+            self._sleep_now()
+        except Exception as exc:
+            log.exception("Zamanlayıcıyla uyku başarısız")
+            self.notify_owners(f"⚠️ Uykuya geçemedim: {exc}")
+        finally:
+            self.last_activity_at = self._last_idle_check = self.clock()
+            self._idle_warned = False
+
     # --- Otomatik uyku ----------------------------------------------------------------------
 
     def unused_for(self) -> float:
@@ -269,7 +382,12 @@ class Bot:
         kullanılmıyorsa önce Telegram'dan haber verir, süre dolunca uyutur."""
         now = self.clock()
         if now - self._last_idle_check > LOOP_GAP_S:
-            self.last_activity_at = max(self.last_activity_at, now)  # arada uyunup uyanıldı
+            # Arada uyunup uyanıldı.
+            self.last_activity_at = max(self.last_activity_at, now)
+            self._backlog = True
+            if self.sleep_timer_at is not None:
+                log.info("Arada uyunduğu için uyku zamanlayıcısı kapatıldı.")
+                self.sleep_timer_at = None
         self._last_idle_check = now
         limit = self.cfg.idle_sleep_s
         if not limit or self.patrol_check_active:
@@ -299,10 +417,8 @@ class Bot:
             f"😴 {format_duration(unused)} boyunca kimse kullanmadığı için uykuya geçiyorum."
             + self._after_sleep_note()
         )
-        self._set_stay_awake(False)
         try:
-            self.before_sleep()
-            self.power.sleep()
+            self._sleep_now()
         except Exception as exc:
             log.exception("Otomatik uyku başarısız")
             self.notify_owners(f"⚠️ Uykuya geçemedim: {exc}")
@@ -340,20 +456,21 @@ class Bot:
             log.warning("Yetkisiz mesaj yok sayıldı (user_id=%s)", user and user.get("id"))
             return None
         chat_id = chat["id"]
-        command = parse_command(msg.get("text", ""))
+        text = msg.get("text", "")
+        command = parse_command(text)
         if command is None:
             self._send(chat_id, "Anlamadım. Butonları kullan ya da /yardim yaz.", KEYBOARD)
             return None
 
         age = self.clock() - msg.get("date", 0)
-        if command in POWER_COMMANDS and age > self.cfg.max_command_age_s:
+        if command in TIME_SENSITIVE and age > self.cfg.max_command_age_s:
             self._send(
                 chat_id,
                 f"⏭️ /{command} {format_duration(age)} önce gönderilmiş, güvenlik için uygulanmadı. "
                 "Hâlâ istiyorsan tekrar gönder.",
             )
             return None
-        return self._dispatch(command, chat_id)
+        return self._dispatch(command, chat_id, command_arg(text))
 
     def help_text(self) -> str:
         idle_min = self.idle_sleep_minutes
@@ -375,21 +492,37 @@ class Bot:
         return (
             "🖥️ <b>PC Remote</b>\n\n"
             + wake
-            + "😴 /uyku — uyut\n"
+            + "😴 /uyku — uyut · /uyku 30 — 30 dk sonra uyut (1,5sa da olur)\n"
             "📊 /durum — açık mı, ne durumda\n"
             "🔒 /kilitle — ekranı kilitle\n"
             "🛌 /hazirda — hazırda beklet (kendi kendine uyanmaz)\n"
             "⏻ /kapat — kapat (onay ister)\n"
             "🔄 /yeniden — yeniden başlat (onay ister)\n"
-            "↩️ /iptal — bekleyen kapatmayı durdur"
+            "↩️ /iptal — bekleyen kapatmayı ya da uyku zamanlayıcısını durdur\n\n"
+            "🎬 <b>Video</b> — 🎬 Video butonu ya da /video: tek mesajlık kumanda\n"
+            "▶️ /oynat · ⏸ /durdur · ⏮ /onceki · ⏭ /sonraki\n"
+            "⏪ /geri · ⏩ /ileri — 10 sn sar (/ileri 60 = 1 dk)\n"
+            "🔊 /ses — ses düzeyi · /ses 40 — %40 yap · /ses + ya da /ses - — 10 aç/kıs\n"
+            "🔇 /sessiz — sesi kapat / geri aç\n"
+            "📸 /ekran — ekran görüntüsü\n"
+            "Uyurken video oynuyorsa önce durdurulur."
             + auto
         )
 
-    def _dispatch(self, command: str, chat_id: int) -> PowerAction | None:
-        if command in ("start", "menu", "yardim", "help"):
+    def _dispatch(self, command: str, chat_id: int, arg: str = "") -> PowerAction | None:
+        if command in VIDEO_COMMANDS:
+            self._video_command(command, chat_id, arg)
+        elif command in ("start", "menu", "yardim", "help"):
             self._send(chat_id, self.help_text(), KEYBOARD)
         elif command == "durum":
             self._send(chat_id, self._status())
+        elif command == "uyku" and arg:
+            minutes = video.parse_minutes(arg)
+            if minutes is None or minutes > video.MAX_TIMER_MIN:
+                self._send(chat_id, "Örnek: /uyku 30 → 30 dk sonra uyur. /uyku 1,5sa da olur (en fazla 12 sa). "
+                                    "/uyku 0 zamanlayıcıyı kapatır.")
+            else:
+                self._send(chat_id, self.set_sleep_timer(minutes))
         elif command == "uyandir":
             was_patrol = self.patrol_check_active
             self._set_stay_awake(True)
@@ -406,8 +539,12 @@ class Bot:
                 text = "☀️ Bilgisayar açık. Sen /uyku diyene kadar uyumayacak."
             self._send(chat_id, text)
         elif command == "iptal":
-            cancelled = self.power.cancel_shutdown()
-            self._send(chat_id, "↩️ Kapatma iptal edildi." if cancelled else "Bekleyen bir kapatma yok.")
+            lines = []
+            if self.sleep_timer_at is not None:
+                lines.append(self.set_sleep_timer(0))
+            if self.power.cancel_shutdown():
+                lines.insert(0, "↩️ Kapatma iptal edildi.")
+            self._send(chat_id, "\n".join(lines) or "Bekleyen bir kapatma ya da uyku zamanlayıcısı yok.")
         elif command == "kilitle":
             if self.session_less:
                 self._send(chat_id, "🔒 Oturum açık değil, bilgisayar zaten giriş ekranında.")
@@ -443,6 +580,15 @@ class Bot:
 
     def _status(self) -> str:
         text = self.status_fn()
+        if self.media is not None and not self.session_less:
+            try:
+                line = video.status_line(self.media.now_playing(), self.media.get_volume())
+            except Exception as exc:
+                log.debug("Durum için medya okunamadı: %s", exc)
+            else:
+                text += f"\n{line}" if line else ""
+        if self.sleep_timer_at is not None:
+            text += "\n" + video.timer_line(self.sleep_timer_at, self.clock())
         if self.patrol_check_active:
             text += (
                 "\n\n⏰ Nöbet kontrolü için kısa süreliğine uyandım, birazdan tekrar uyuyacağım. "
@@ -461,9 +607,12 @@ class Bot:
         if not self._authorized(cq.get("from"), chat):
             log.warning("Yetkisiz buton yok sayıldı (user_id=%s)", (cq.get("from") or {}).get("id"))
             return None
-        self._answer(cq["id"])
         chat_id, message_id = chat["id"], msg.get("message_id")
         data = cq.get("data", "")
+        if data.startswith("v:"):
+            self._on_video_button(cq["id"], chat_id, message_id, data[2:])
+            return None
+        self._answer(cq["id"])
 
         if data == "no":
             self._edit(chat_id, message_id, "✖️ Vazgeçildi.")
@@ -489,16 +638,14 @@ class Bot:
             text = "😴 Uykuya geçiyor." + self._after_sleep_note()
 
             def run() -> None:
-                self._set_stay_awake(False)
-                self.before_sleep()
-                self.power.sleep()
+                self.sleep_timer_at = None
+                self._sleep_now()
         elif command == "hazirda":
             text = "🛌 Hazırda bekletmeye geçiyor. Bu modda kendi kendine uyanmaz; açmak için başına gitmek gerekir."
 
             def run() -> None:
-                self._set_stay_awake(False)
-                self.before_hibernate()
-                self.power.hibernate()
+                self.sleep_timer_at = None
+                self._sleep_now(hibernate=True)
         elif command == "kapat":
             text = f"⏻ {when} kapanıyor. Vazgeçersen /iptal."
 
@@ -514,6 +661,112 @@ class Bot:
         self._send(chat_id, text)
         return PowerAction(command, chat_id, run)
 
+    # --- 🎬 Video ---------------------------------------------------------------------------
+
+    def _video_unavailable(self) -> str | None:
+        if self.session_less:
+            return "👤 Oturum açık değil (giriş ekranında). Video ve ses kontrolü oturum açılınca çalışır."
+        if self.media is None:
+            return "Video ve ses kontrolü bu kopyada yok."
+        return None
+
+    def _video_command(self, command: str, chat_id: int, arg: str) -> None:
+        reason = self._video_unavailable()
+        if reason:
+            self._send(chat_id, reason)
+            return
+        try:
+            if command == "video":
+                self._show_panel(chat_id)
+            elif command == "ekran":
+                self._send_screenshot(chat_id)
+            elif command == "ses":
+                volume = self.media.get_volume()
+                if arg:
+                    level = video.parse_volume(arg, volume.level)
+                    if level is None:
+                        self._send(chat_id, "Örnek: /ses 40 → %40 yapar. /ses + ya da /ses - → 10 açar/kısar.")
+                        return
+                    volume = self.media.set_volume(level)
+                self._send(chat_id, video.volume_line(volume))
+            else:
+                action = video.TEXT_ACTIONS[command]
+                seconds = video.parse_seconds(arg) if action in ("fwd", "back") else video.SEEK_S
+                if seconds is None:
+                    self._send(chat_id, f"Örnek: /{command} 30 → 30 sn sarar.")
+                    return
+                self._send(chat_id, video.run(self.media, action, seconds))
+        except Exception as exc:
+            log.exception("Video komutu başarısız: %s", command)
+            self._send(chat_id, f"⚠️ Yapılamadı: {html.escape(str(exc))}")
+
+    def _on_video_button(self, callback_id: str, chat_id: int, message_id: int | None, action: str) -> None:
+        reason = self._video_unavailable()
+        if reason:
+            self._answer(callback_id, reason)
+            return
+        if self.patrol_check_active or self._backlog_batch:
+            log.info("PC uyurken/kapalıyken basılmış video butonu uygulanmadı: %s", action)
+            self._answer(callback_id, "PC uyurken basılmış, uygulanmadı. Tekrar bas.")
+            return
+        if action == "timer":
+            self._answer(callback_id)
+            self._show_panel(chat_id, message_id, timer_menu=True)
+            return
+        if action == "shot":
+            self._answer(callback_id, "📸 Ekran görüntüsü alınıyor…")
+            self._send_screenshot(chat_id)
+            return
+        toast: str | None = None
+        if action.startswith("t") and action[1:].isdigit():
+            toast = self.set_sleep_timer(int(action[1:]))
+        elif action != "refresh":
+            try:
+                toast = video.run(self.media, action)
+            except Exception as exc:
+                log.exception("Video butonu başarısız: %s", action)
+                toast = f"⚠️ Yapılamadı: {exc}"
+            if action in ("play", "pause", "next", "prev", "fwd", "back"):
+                self.pause(0.5)  # uygulamanın yeni durumu Windows'a bildirmesi için
+        self._answer(callback_id, toast)
+        self._show_panel(chat_id, message_id)
+
+    def _show_panel(self, chat_id: int, message_id: int | None = None, timer_menu: bool = False) -> None:
+        """Video panelini gönderir; message_id verilirse o mesajı günceller."""
+        text, muted = video.panel_text(self.media, self.sleep_timer_at, self.clock())
+        if timer_menu:
+            text += "\n\n" + video.TIMER_PROMPT
+            markup = video.timer_markup(self.sleep_timer_at is not None)
+        else:
+            markup = video.panel_markup(muted)
+        if message_id is None:
+            self._send(chat_id, text, markup)
+        else:
+            self._edit(chat_id, message_id, text, markup)
+
+    def _send_screenshot(self, chat_id: int) -> None:
+        try:
+            self.client.send_chat_action(chat_id, "upload_photo")
+        except (NetworkError, TelegramError):
+            pass
+        try:
+            shots = self.media.screenshots()
+        except Exception as exc:
+            log.warning("Ekran görüntüsü alınamadı: %s", exc)
+            self._send(chat_id, f"⚠️ Ekran görüntüsü alınamadı: {html.escape(str(exc))}")
+            return
+        caption = f"📸 {datetime.fromtimestamp(self.clock()):%H:%M:%S}"
+        if len(shots) > 1:
+            caption += f" · {len(shots)} ekran"
+        if any(shot.mostly_black for shot in shots):
+            caption += ("\nSiyah görünen ekranda büyük ihtimalle korumalı bir video (Netflix, HBO gibi) "
+                        "oynuyor. Windows bunları ekran görüntüsüne koymaz.")
+        try:
+            self.client.send_photos(chat_id, [shot.png for shot in shots], caption)
+        except (NetworkError, TelegramError) as exc:
+            log.warning("Ekran görüntüsü gönderilemedi: %s", exc)
+            self._send(chat_id, f"⚠️ Ekran görüntüsü gönderilemedi: {html.escape(str(exc))}")
+
     # --- Gönderim yardımcıları (hata olursa döngüyü düşürmez) ---------------------------------
 
     def _send(self, chat_id: int, text: str, markup: dict | None = None) -> None:
@@ -522,26 +775,30 @@ class Bot:
         except (NetworkError, TelegramError) as exc:
             log.warning("Mesaj gönderilemedi: %s", exc)
 
-    def _edit(self, chat_id: int, message_id: int | None, text: str) -> None:
+    def _edit(self, chat_id: int, message_id: int | None, text: str, markup: dict | None = None) -> None:
         if message_id is None:
             return
         try:
-            self.client.edit_message_text(chat_id, message_id, text)
-        except (NetworkError, TelegramError) as exc:
+            self.client.edit_message_text(chat_id, message_id, text, markup)
+        except TelegramError as exc:
+            if "not modified" in exc.description:
+                return  # aynı metin: değişecek bir şey yok
+            log.warning("Mesaj düzenlenemedi: %s", exc)
+        except NetworkError as exc:
             log.warning("Mesaj düzenlenemedi: %s", exc)
 
-    def _answer(self, callback_query_id: str) -> None:
+    def _answer(self, callback_query_id: str, text: str | None = None) -> None:
         try:
-            self.client.answer_callback_query(callback_query_id)
+            self.client.answer_callback_query(callback_query_id, text[:200] if text else None)
         except (NetworkError, TelegramError) as exc:
             log.debug("Buton yanıtlanamadı: %s", exc)
 
-    def notify_owners(self, text: str) -> bool:
+    def notify_owners(self, text: str, markup: dict | None = None) -> bool:
         """Tüm yetkili kullanıcılara mesaj gönderir; en az biri başarılıysa True."""
         ok = False
         for user_id in self.cfg.allowed_user_ids:
             try:
-                self.client.send_message(user_id, text)
+                self.client.send_message(user_id, text, markup)
                 ok = True
             except (NetworkError, TelegramError) as exc:
                 log.warning("Bildirim gönderilemedi (%s): %s", user_id, exc)

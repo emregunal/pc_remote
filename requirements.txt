@@ -1,1 +1,6 @@
 psutil==7.0.0
+# Video: Windows'un medya oturumları (oynat/durdur, ne oynuyor)
+winrt-runtime==4.2.1
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Media.Control==4!10.0.28000.3231

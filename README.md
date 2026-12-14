@@ -1,7 +1,9 @@
 # PC Remote
 
 Telegram'dan Windows bilgisayarı **uyut, uyandır, kilitle, kapat, yeniden başlat**, durumunu sor.
-Uyandırma için ek cihaz gerekmez: **nöbet modu** var.
+Uyandırma için ek cihaz gerekmez: **nöbet modu** var. **🎬 Video** bölümüyle oynayan videoyu
+durdur/oynat, sesi aç/kıs/kapat, ekran görüntüsü al, "30 dk sonra uyu" de
+(bkz. [Video ve ses](#video-ve-ses)).
 
 ## Nöbet modu nasıl çalışır?
 
@@ -113,11 +115,61 @@ Bu bilgisayarda zaten açık. Kapalıysa bot açılışta Telegram'dan uyarır.
 | 🛌 Hazırda Beklet `/hazirda` | RAM'i diske yazıp kapanır, **kendi kendine uyanmaz** |
 | ⏻ Kapat `/kapat` | Onay ister, 30 sn sonra kapatır |
 | 🔄 Yeniden Başlat `/yeniden` | Onay ister, 30 sn sonra yeniden başlatır |
-| `/iptal` | Bekleyen kapatmayı/yeniden başlatmayı durdurur |
+| `/uyku 30` | 30 dk sonra uyutur (uyku zamanlayıcısı, `/uyku 1,5sa` da olur) |
+| `/iptal` | Bekleyen kapatmayı/yeniden başlatmayı ya da uyku zamanlayıcısını durdurur |
+| 🎬 Video `/video` | Video ve ses kumandası (aşağıda) |
 
 Bot kendiliğinden de mesaj atar: **🟢 Bilgisayar açıldı**, **☀️ PC uyandı** (nöbet dışı uyanışlarda),
 **⏳ / 😴 otomatik uyku** uyarısı.
 Nöbet kontrolleri sessizdir, her saat mesaj gelmez.
+
+## Video ve ses
+
+**🎬 Video** butonu tek bir kumanda mesajı açar. Altındaki butona basınca işlem yapılır, mesaj
+yeni durumla güncellenir ve telefonda üstte kısa bir sonuç yazısı belirir.
+
+```
+🎬 Video
+
+▶️ House of the Dragon
+Chrome · 6:30 / 1:13:44
+🔊 Ses %45 · Headphones (High Definition Audio Device)
+
+[▶️ Oynat]        [⏸ Durdur]
+[⏪ 10 sn]         [⏩ 10 sn]
+[⏮ Önceki]        [⏭ Sonraki]
+[🔉 Sesi kıs]      [🔊 Sesi aç]
+[🔇 Sesi kapat]    [📸 Ekran görüntüsü]
+[⏲️ Uyku zamanlayıcı] [🔄 Yenile]
+```
+
+| Komut | Ne yapar |
+|---|---|
+| `/oynat` `/durdur` | Videoyu/müziği oynatır, durdurur. Durdur, oynayan her şeyi durdurur |
+| `/onceki` `/sonraki` | Önceki/sonraki video ya da şarkı |
+| `/geri` `/ileri` | 10 sn sarar; `/ileri 60` 1 dk sarar |
+| `/ses` | Ses düzeyini gösterir. `/ses 40` %40 yapar, `/ses +` / `/ses -` 10 açar/kısar |
+| `/sessiz` | Sesi kapatır, tekrar gönderince geri açar |
+| `/ekran` | Her ekranın görüntüsünü ayrı fotoğraf olarak gönderir |
+| `/uyku 30` | 30 dk sonra uyutur. Panelde ⏲️ ile 15 dk–2 sa arası seçilir |
+
+- Oynat/durdur, Windows'un **medya oturumları** üzerinden çalışır: tarayıcı (YouTube, Netflix,
+  HBO), Spotify, Filmler ve TV gibi uygulamalar "şu an ne çalıyor" bilgisini Windows'a bildirir
+  (klavyedeki ses tuşuna basınca çıkan küçük kutu). Bu yüzden ekran kilitliyken de çalışır ve
+  panelde neyin oynadığı görünür. Kendini bildirmeyen eski programlarda klavyedeki oynat/durdur
+  tuşuna basılmış gibi yapılır.
+- İleri/geri sarmayı her site desteklemez; desteklemeyende "desteklemiyor" yazar.
+- **Sesi aç**, ses kapalıysa önce sesi geri açar, düzeyi değiştirmez.
+- **Uyumadan önce oynayan video durdurulur** (😴 Uyku, otomatik uyku, zamanlayıcı, hazırda
+  bekletme). Yoksa PC her uyandığında, saatlik nöbet kontrolünde bile, video kaldığı yerden sesli
+  devam ederdi.
+- **Uyku zamanlayıcısı** dolduğunda biri klavye/fareyi son 2 dk içinde kullandıysa uyutmaz, haber
+  verir. PC zamanlayıcı dolmadan başka bir yolla uyursa zamanlayıcı iptal olur.
+- **Ekran görüntüsü:** Netflix, HBO gibi korumalı videolar ekran görüntüsünde siyah çıkar (Windows
+  bunu engeller); bot bunu mesajda belirtir. Ekran kilitliyken görüntü alınamaz.
+- PC uyurken basılan video butonları uyanınca uygulanmaz ("PC uyurken basılmış" der). Uyurken
+  gönderilen `/oynat` gibi komutlar da 2 dakikadan eskiyse uygulanmaz.
+- Oturum açık değilken (giriş ekranında) video ve ses kontrolü çalışmaz.
 
 ## Güvenlik ve güvenilirlik
 

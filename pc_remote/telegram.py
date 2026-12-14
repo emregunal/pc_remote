@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import secrets
 import socket
 import urllib.error
 import urllib.request
 from typing import Any
 
 API_BASE = "https://api.telegram.org"
+# Fotoğraf olarak en fazla bu kadar gönderilebilir; büyüğü dosya olarak gider.
+MAX_PHOTO_BYTES = 10_000_000
+UPLOAD_TIMEOUT_S = 90.0
 
 
 class TelegramError(Exception):
@@ -24,6 +28,27 @@ class NetworkError(Exception):
     """Ağ yok / zaman aşımı. Uykudan dönüşte bir süre normaldir."""
 
 
+def multipart(fields: dict[str, Any], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
+    """multipart/form-data gövdesi. files: alan adı -> (dosya adı, içerik, içerik türü)."""
+    boundary = secrets.token_hex(16)
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        if value is None:
+            continue
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value)
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        )
+    for name, (filename, data, content_type) in files.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode() + data + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 class TelegramClient:
     def __init__(self, token: str, request_timeout_s: float = 15.0):
         self._token = token
@@ -31,10 +56,14 @@ class TelegramClient:
 
     def call(self, method: str, timeout_s: float | None = None, **params: Any) -> Any:
         payload = {k: v for k, v in params.items() if v is not None}
+        body = json.dumps(payload).encode("utf-8")
+        return self._post(method, body, "application/json", timeout_s)
+
+    def _post(self, method: str, body: bytes, content_type: str, timeout_s: float | None) -> Any:
         request = urllib.request.Request(
             f"{API_BASE}/bot{self._token}/{method}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            data=body,
+            headers={"Content-Type": content_type},
             method="POST",
         )
         try:
@@ -78,10 +107,37 @@ class TelegramClient:
             disable_web_page_preview=True,
         )
 
-    def edit_message_text(self, chat_id: int, message_id: int, text: str) -> dict:
+    def edit_message_text(
+        self, chat_id: int, message_id: int, text: str, reply_markup: dict | None = None
+    ) -> dict:
         return self.call(
-            "editMessageText", chat_id=chat_id, message_id=message_id, text=text, parse_mode="HTML"
+            "editMessageText", chat_id=chat_id, message_id=message_id, text=text,
+            parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True,
         )
+
+    def send_photos(self, chat_id: int, images: list[bytes], caption: str = "") -> None:
+        """PNG'leri gönderir: biri fotoğraf, birden çoğu tek albüm olarak. Fotoğraf sınırını aşan
+        olursa hepsi dosya olarak gider (Telegram fotoğrafı sıkıştırır, dosyayı olduğu gibi bırakır)."""
+        as_files = any(len(png) > MAX_PHOTO_BYTES for png in images)
+        kind, field = ("document", "document") if as_files else ("photo", "photo")
+        if len(images) == 1:
+            body, ctype = multipart(
+                {"chat_id": chat_id, "caption": caption or None, "parse_mode": "HTML"},
+                {field: ("ekran.png", images[0], "image/png")},
+            )
+            self._post("sendDocument" if as_files else "sendPhoto", body, ctype, UPLOAD_TIMEOUT_S)
+            return
+        media = [{"type": kind, "media": f"attach://ekran{i}"} for i in range(len(images))]
+        if caption:
+            media[0].update(caption=caption, parse_mode="HTML")
+        body, ctype = multipart(
+            {"chat_id": chat_id, "media": media},
+            {f"ekran{i}": (f"ekran{i + 1}.png", png, "image/png") for i, png in enumerate(images)},
+        )
+        self._post("sendMediaGroup", body, ctype, UPLOAD_TIMEOUT_S)
+
+    def send_chat_action(self, chat_id: int, action: str) -> bool:
+        return self.call("sendChatAction", chat_id=chat_id, action=action)
 
     def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> bool:
         return self.call("answerCallbackQuery", callback_query_id=callback_query_id, text=text)

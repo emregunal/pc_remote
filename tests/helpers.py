@@ -2,6 +2,7 @@
 
 from pc_remote.bot import Bot
 from pc_remote.config import Config
+from pc_remote.media import ALREADY, OK, NowPlaying, Shot, Volume
 
 OWNER = 111
 STRANGER = 999
@@ -50,6 +51,9 @@ class FakeClient:
         self.get_updates_calls = []
         self.sent = []
         self.edited = []
+        self.answers = []  # (callback id, kısa yazı)
+        self.photos = []  # (chat_id, png listesi, açıklama)
+        self.fail_edit_with = None  # edit_message_text bu hatayı fırlatsın
 
     def get_updates(self, offset, timeout_s=30, limit=100):
         self.get_updates_calls.append((offset, timeout_s, limit))
@@ -61,12 +65,96 @@ class FakeClient:
         self.sent.append((chat_id, text, reply_markup))
         return {}
 
-    def edit_message_text(self, chat_id, message_id, text):
-        self.edited.append((chat_id, message_id, text))
+    def edit_message_text(self, chat_id, message_id, text, reply_markup=None):
+        if self.fail_edit_with:
+            raise self.fail_edit_with
+        self.edited.append((chat_id, message_id, text, reply_markup))
         return {}
 
     def answer_callback_query(self, callback_query_id, text=None):
+        self.answers.append((callback_query_id, text))
         return True
+
+    def send_photos(self, chat_id, images, caption=""):
+        self.photos.append((chat_id, images, caption))
+
+    def send_chat_action(self, chat_id, action):
+        return True
+
+
+class FakeMedia:
+    """Windows medya/ses modülünün yerine: çağrıları kaydeder, durumu bellekte tutar."""
+
+    def __init__(self, playing=True, level=50, muted=False):
+        self.calls = []
+        self.np = NowPlaying("Chrome", "Dizi <1>", "", playing, 80.0, 3600.0)
+        self.level, self.muted = level, muted
+        self.seek_result = OK
+        self.shots = [Shot(b"PNG1", 10, 10, False)]
+        self.fail = None  # her çağrı bu hatayı fırlatsın
+
+    def _call(self, name, *args):
+        if self.fail:
+            raise self.fail
+        self.calls.append((name, *args) if args else name)
+
+    def now_playing(self):
+        self._call("now_playing")
+        return self.np
+
+    def play(self):
+        self._call("play")
+        if self.np and self.np.playing:
+            return ALREADY
+        self.np = self.np and NowPlaying(**{**self.np.__dict__, "playing": True})
+        return OK
+
+    def pause(self):
+        self._call("pause")
+        if self.np and not self.np.playing:
+            return ALREADY
+        self.np = self.np and NowPlaying(**{**self.np.__dict__, "playing": False})
+        return OK
+
+    def next_track(self):
+        self._call("next")
+        return OK
+
+    def previous_track(self):
+        self._call("prev")
+        return OK
+
+    def seek(self, delta_s):
+        self._call("seek", delta_s)
+        return self.seek_result
+
+    def pause_all(self):
+        self._call("pause_all")
+        was = bool(self.np and self.np.playing)
+        if was:
+            self.np = NowPlaying(**{**self.np.__dict__, "playing": False})
+        return int(was)
+
+    def _volume(self):
+        return Volume(self.level, self.muted, "Hoparlör")
+
+    def get_volume(self):
+        self._call("get_volume")
+        return self._volume()
+
+    def set_volume(self, level):
+        self._call("set_volume", level)
+        self.level = min(100, max(0, level))
+        return self._volume()
+
+    def set_mute(self, muted):
+        self._call("set_mute", muted)
+        self.muted = muted
+        return self._volume()
+
+    def screenshots(self):
+        self._call("screenshots")
+        return self.shots
 
 
 class FakeTimer:
@@ -122,7 +210,7 @@ def callback(update_id, data, user=OWNER, prompt_age=0, message_id=500):
     }
 
 
-def make_bot(batches=None, idle=3600.0, delay=30, patrol_min=60, clock=None, idle_sleep_min=60):
+def make_bot(batches=None, idle=3600.0, delay=30, patrol_min=60, clock=None, idle_sleep_min=60, media=None):
     """`idle`: klavye/fareden beri geçen sn ya da bunu döndüren fonksiyon."""
     cfg = Config(
         bot_token="1:x",
@@ -137,6 +225,7 @@ def make_bot(batches=None, idle=3600.0, delay=30, patrol_min=60, clock=None, idl
         cfg, client, power,
         status_fn=lambda: "DURUM",
         idle_fn=idle if callable(idle) else (lambda: idle),
+        media=media if media is not None else FakeMedia(),
         clock=clock or (lambda: NOW),
         pause=lambda s: None,
     )
