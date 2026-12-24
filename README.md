@@ -194,6 +194,11 @@ Chrome · 6:30 / 1:13:44
 ## Sorun giderme
 
 - Günlük: `logs\pc_remote.log` (nöbet kontrolleri de buraya yazılır).
+- **Bot cevap vermiyorsa ya da kodu değiştirdiysen:** masaüstündeki **PC Remote'u yeniden başlat**
+  kısayoluna çift tıkla. Botu durdurup yeniden başlatır, hazır olunca pencere kendiliğinden kapanır
+  ve Telegram'a "🟢 PC Remote başladı" gelir. Yönetici onayı istemez. Başlayamazsa sebebini ve
+  günlüğün son satırlarını gösterir. Kısayol yoksa: `.\scripts\yeniden_baslat.ps1 -KisayolKur`
+  (kısayolsuz çalıştırmak için `.\scripts\yeniden_baslat.ps1`).
 - Botu durdurmak/kaldırmak: `.\scripts\gorev_kaldir.ps1` (iki görevi de kaldırır, yönetici onayı ister)
 - Uzaktan komutlar cevapsız kalıyorsa günlükte o saatte `PC Remote çalışıyor` satırı var mı bak.
   Oturumsuz kopya `(oturum açık değil)` diye yazar, oturum açılınca "devrediliyor" yazıp kapanır.
